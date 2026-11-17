@@ -44,6 +44,39 @@ function parseGpx(gpxText) {
   return lines;
 }
 
+// Reads a Mapbox Directions API response and returns the first route's
+// coordinates as track points (same shape as parseGpx's points).
+function parseRouteJson(jsonText) {
+  let data;
+  try {
+    data = JSON.parse(jsonText);
+  } catch {
+    throw new Error("Could not parse this file as JSON");
+  }
+
+  const coords = data?.routes?.[0]?.geometry?.coordinates;
+  if (!Array.isArray(coords)) {
+    throw new Error(
+      "No routes[0].geometry.coordinates found - request the route with geometries=geojson",
+    );
+  }
+
+  const points = coords
+    .map(([lon, lat, ele]) => ({
+      lon,
+      lat,
+      ele: typeof ele === "number" ? ele : null,
+      time: null,
+    }))
+    .filter((p) => Number.isFinite(p.lon) && Number.isFinite(p.lat));
+
+  if (points.length < 2) {
+    throw new Error("The route has fewer than 2 points");
+  }
+
+  return points;
+}
+
 function toLngLat(point) {
   return [point.lon, point.lat];
 }
@@ -82,6 +115,140 @@ ${trkpts}
 
 const clamp01 = (value) => Math.min(1, Math.max(0, value));
 
+// Great-circle distance between two [lng, lat] pairs, in meters.
+function haversineDistance([lng1, lat1], [lng2, lat2]) {
+  const R = 6371000;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+const MIN_STEP_M = 1; // ignore repeated or near-identical points
+const STRAIGHT_DEG_PER_M = 1;
+
+// Initial compass bearing from one [lng, lat] to another, in degrees
+// (0 = north, clockwise).
+function bearing([lng1, lat1], [lng2, lat2]) {
+  const toRad = (d) => (d * Math.PI) / 180;
+  const φ1 = toRad(lat1),
+    φ2 = toRad(lat2),
+    Δλ = toRad(lng2 - lng1);
+  const y = Math.sin(Δλ) * Math.cos(φ2);
+  const x =
+    Math.cos(φ1) * Math.sin(φ2) - Math.sin(φ1) * Math.cos(φ2) * Math.cos(Δλ);
+  return (Math.atan2(y, x) * 180) / Math.PI;
+}
+
+// Splits a track ([lng, lat] coords) into left/right/straight pieces.
+// Returns the grouped turns plus per-segment debug info for the map overlay.
+function createRallyLegend(coords) {
+  const bearings = [];
+  for (let i = 1; i < coords.length; i++) {
+    const l = haversineDistance(coords[i - 1], coords[i]);
+    const angle = bearing(coords[i - 1], coords[i]);
+    bearings.push({ angle, l });
+  }
+
+  const turns = [];
+  // One entry per pair of consecutive points, so the map can color each
+  // piece of the track by its classified direction.
+  const segments = [];
+
+  bearings.forEach((b, index) => {
+    const lastDirection = turns.length ? turns.at(-1).direction : "straight";
+    const currentBearing =
+      index === 0
+        ? 0
+        : ((b.angle - bearings[index - 1].angle + 540) % 360) - 180;
+
+    const stepLength = b.l;
+
+    const curvature = stepLength > MIN_STEP_M ? currentBearing / stepLength : 0;
+    const currentDirection =
+      Math.abs(curvature) < STRAIGHT_DEG_PER_M
+        ? "straight"
+        : curvature > 0
+          ? "right"
+          : "left";
+
+    segments.push({
+      coords: [coords[index], coords[index + 1]],
+      direction: currentDirection,
+      bearing: b.angle,
+      delta: currentBearing,
+      curvature,
+      length: stepLength,
+    });
+
+    if (lastDirection === currentDirection) {
+      if (turns.length === 0) {
+        turns.push({
+          direction: currentDirection,
+          length: stepLength,
+          curvature: curvature,
+          steps: 1,
+        });
+      } else {
+        turns.at(-1).length += stepLength;
+        turns.at(-1).steps++;
+        turns.at(-1).curvature = turns.at(-1).curvature + curvature;
+      }
+    } else {
+      turns.push({
+        direction: currentDirection,
+        length: stepLength,
+        curvature: curvature,
+        steps: 1,
+      });
+    }
+  });
+
+  const legend = turns.map((turn) => {
+    let sharpness = 6 - Math.abs(turn.curvature).toFixed(0);
+    if (sharpness === 0) {
+      sharpness = "square";
+    }
+    if (turn.direction === "straight") {
+      return `in ${turn.length.toFixed(0)} meters`;
+    } else {
+      return `${sharpness} ${turn.direction}` + "<br />";
+    }
+  });
+
+  return { turns, segments, legend };
+}
+
+const DIRECTION_COLORS = {
+  left: "#0090ff",
+  right: "#f76b15",
+  straight: "#8b8d98",
+};
+
+// GeoJSON for the turns debug overlay.
+function turnsGeojson(coords, setRlegend) {
+  const { segments, legend } = createRallyLegend(coords);
+  setRlegend(legend.join(" "));
+  return {
+    type: "FeatureCollection",
+    features: segments.map((s, i) => ({
+      type: "Feature",
+      geometry: { type: "LineString", coordinates: s.coords },
+      properties: {
+        index: i,
+        direction: s.direction,
+        bearing: s.bearing,
+        delta: s.delta,
+        curvature: s.curvature,
+        length: s.length,
+      },
+    })),
+  };
+}
+
 export default function GpxEditor() {
   const mapContainerRef = useRef(null);
   const mapRef = useRef(null);
@@ -108,6 +275,8 @@ export default function GpxEditor() {
   // the full track.
   const [startPos, setStartPos] = useState(0);
   const [endPos, setEndPos] = useState(1);
+
+  const [rLegend, setRlegend] = useState("");
 
   useEffect(() => {
     setIsClient(true);
@@ -196,6 +365,55 @@ export default function GpxEditor() {
       });
     }
 
+    // Debug overlay: each segment colored by the direction createRallyLegend
+    // classified it as. Click a segment to see its bearing, change in bearing
+    // and curvature.
+    const turnsData = turnsGeojson(coords, setRlegend);
+    const turnsSource = map.getSource("gpx-turns");
+    if (turnsSource) {
+      turnsSource.setData(turnsData);
+    } else {
+      map.addSource("gpx-turns", { type: "geojson", data: turnsData });
+      map.addLayer({
+        id: "gpx-turns-line",
+        type: "line",
+        source: "gpx-turns",
+        layout: { "line-join": "round", "line-cap": "round" },
+        paint: {
+          "line-color": [
+            "match",
+            ["get", "direction"],
+            "left",
+            DIRECTION_COLORS.left,
+            "right",
+            DIRECTION_COLORS.right,
+            DIRECTION_COLORS.straight,
+          ],
+          "line-width": 5,
+        },
+      });
+
+      map.on("click", "gpx-turns-line", (e) => {
+        const p = e.features[0].properties;
+        new window.mapboxgl.Popup()
+          .setLngLat(e.lngLat)
+          .setHTML(
+            `<b>#${p.index} ${p.direction}</b><br>` +
+              `bearing: ${p.bearing.toFixed(1)}°<br>` +
+              `Δ bearing: ${p.delta.toFixed(1)}°<br>` +
+              `length: ${p.length.toFixed(1)} m<br>` +
+              `curvature: ${p.curvature.toFixed(2)}°/m`,
+          )
+          .addTo(map);
+      });
+      map.on("mouseenter", "gpx-turns-line", () => {
+        map.getCanvas().style.cursor = "pointer";
+      });
+      map.on("mouseleave", "gpx-turns-line", () => {
+        map.getCanvas().style.cursor = "";
+      });
+    }
+
     const first = coords[0];
     const last = coords[coords.length - 1];
 
@@ -268,8 +486,9 @@ export default function GpxEditor() {
 
     try {
       const text = await file.text();
-      const lines = parseGpx(text);
-      const points = lines.flat();
+      const isJson =
+        /\.json$/i.test(file.name) || text.trimStart().startsWith("{");
+      const points = isJson ? parseRouteJson(text) : parseGpx(text).flat();
 
       setHasTrack(true);
       setStartPos(0);
@@ -299,7 +518,9 @@ export default function GpxEditor() {
     const blob = new Blob([xml], { type: "application/gpx+xml" });
     const url = URL.createObjectURL(blob);
 
-    const baseName = fileName ? fileName.replace(/\.gpx$/i, "") : "track";
+    const baseName = fileName
+      ? fileName.replace(/\.(gpx|json)$/i, "")
+      : "track";
     const link = document.createElement("a");
     link.href = url;
     link.download = `${baseName}-trimmed.gpx`;
@@ -336,10 +557,10 @@ export default function GpxEditor() {
     <div>
       <div className="gpx-editor-toolbar">
         <label className="gpx-editor-button">
-          {fileName || "Choose a GPX file"}
+          {fileName || "Choose a GPX or route JSON file"}
           <input
             type="file"
-            accept=".gpx,application/gpx+xml"
+            accept=".gpx,application/gpx+xml,.json,application/json"
             onChange={handleFileChange}
             hidden
           />
@@ -385,6 +606,9 @@ export default function GpxEditor() {
           >
             Download trimmed GPX
           </button>
+          <div>
+            <p dangerouslySetInnerHTML={{ __html: rLegend }}></p>
+          </div>
         </div>
       )}
     </div>
