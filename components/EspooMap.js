@@ -1,5 +1,173 @@
 import { useEffect, useRef, useState } from "react";
 
+import { MapStyleSelector } from "./styleSelector";
+
+// EPSG:3879 (ETRS-GK25FIN) <-> WGS84 conversion: Transverse Mercator on
+// GRS80, central meridian 25°E, scale 1, false easting 25 500 000 m.
+// Uses Krüger's series (accurate to well under a millimetre here).
+const GK25 = (() => {
+  const a = 6378137;
+  const f = 1 / 298.257222101;
+  const n = f / (2 - f);
+  return {
+    A: (a / (1 + n)) * (1 + n ** 2 / 4 + n ** 4 / 64),
+    alpha: [
+      n / 2 - (2 * n ** 2) / 3 + (5 * n ** 3) / 16,
+      (13 * n ** 2) / 48 - (3 * n ** 3) / 5,
+      (61 * n ** 3) / 240,
+    ],
+    beta: [
+      n / 2 - (2 * n ** 2) / 3 + (37 * n ** 3) / 96,
+      n ** 2 / 48 + n ** 3 / 15,
+      (17 * n ** 3) / 480,
+    ],
+    delta: [
+      2 * n - (2 * n ** 2) / 3 - 2 * n ** 3,
+      (7 * n ** 2) / 3 - (8 * n ** 3) / 5,
+      (56 * n ** 3) / 15,
+    ],
+    e: (2 * Math.sqrt(n)) / (1 + n),
+    lon0: (25 * Math.PI) / 180,
+    falseEasting: 25500000,
+  };
+})();
+
+// [lng, lat] -> [easting, northing] in EPSG:3879.
+function toGk25([lng, lat]) {
+  const { A, alpha, e, lon0, falseEasting } = GK25;
+  const phi = (lat * Math.PI) / 180;
+  const lambda = (lng * Math.PI) / 180 - lon0;
+  const t = Math.sinh(
+    Math.atanh(Math.sin(phi)) - e * Math.atanh(e * Math.sin(phi)),
+  );
+  const xi = Math.atan(t / Math.cos(lambda));
+  const eta = Math.atanh(Math.sin(lambda) / Math.sqrt(1 + t * t));
+  let x = xi;
+  let y = eta;
+  alpha.forEach((al, j) => {
+    const k = 2 * (j + 1);
+    x += al * Math.sin(k * xi) * Math.cosh(k * eta);
+    y += al * Math.cos(k * xi) * Math.sinh(k * eta);
+  });
+  return [falseEasting + A * y, A * x];
+}
+
+// [easting, northing] in EPSG:3879 -> [lng, lat].
+function fromGk25([easting, northing]) {
+  const { A, beta, delta, lon0, falseEasting } = GK25;
+  const xi = northing / A;
+  const eta = (easting - falseEasting) / A;
+  let xiP = xi;
+  let etaP = eta;
+  beta.forEach((b, j) => {
+    const k = 2 * (j + 1);
+    xiP -= b * Math.sin(k * xi) * Math.cosh(k * eta);
+    etaP -= b * Math.cos(k * xi) * Math.sinh(k * eta);
+  });
+  const chi = Math.asin(Math.sin(xiP) / Math.cosh(etaP));
+  let phi = chi;
+  delta.forEach((d, j) => {
+    phi += d * Math.sin(2 * (j + 1) * chi);
+  });
+  const lambda = lon0 + Math.atan(Math.sinh(etaP) / Math.cos(xiP));
+  return [(lambda * 180) / Math.PI, (phi * 180) / Math.PI];
+}
+
+const WFS_URL = "https://kartat.espoo.fi/teklaogcweb/wfs.ashx";
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+// "x,y[,z] x,y[,z] ..." -> [[x, y], ...] (drops any z value).
+function parseGmlCoordList(text) {
+  return text
+    .trim()
+    .split(/\s+/)
+    .map((pair) => pair.split(",").slice(0, 2).map(Number));
+}
+
+// Generic GML2 -> GeoJSON for simple WFS layers in EPSG:4326: copies every
+// GIS:* field into properties and handles Point, LineString and
+// MultiGeometry-of-LineStrings (-> MultiLineString).
+function wfsGmlToGeoJSON(gmlText, typeName) {
+  const xml = new DOMParser().parseFromString(gmlText, "text/xml");
+  const features = [];
+
+  for (const member of xml.getElementsByTagName("gml:featureMember")) {
+    const el = member.getElementsByTagName(typeName)[0];
+    if (!el) continue;
+
+    const properties = {};
+    for (const child of el.children) {
+      if (child.tagName === "GIS:Geometry") continue;
+      const value = child.textContent.trim();
+      if (value === "") continue;
+      const num = Number(value);
+      properties[child.tagName.replace("GIS:", "")] =
+        Number.isNaN(num) ? value : num;
+    }
+
+    const point = el.getElementsByTagName("gml:Point")[0];
+    const lines = Array.from(el.getElementsByTagName("gml:LineString")).map(
+      (ls) =>
+        parseGmlCoordList(
+          ls.getElementsByTagName("gml:coordinates")[0]?.textContent || "",
+        ),
+    );
+
+    let geometry = null;
+    if (point) {
+      const [coord] = parseGmlCoordList(
+        point.getElementsByTagName("gml:coordinates")[0]?.textContent || "",
+      );
+      geometry = { type: "Point", coordinates: coord };
+    } else if (lines.length === 1) {
+      geometry = { type: "LineString", coordinates: lines[0] };
+    } else if (lines.length > 1) {
+      geometry = { type: "MultiLineString", coordinates: lines };
+    }
+
+    if (geometry) features.push({ type: "Feature", geometry, properties });
+  }
+
+  return { type: "FeatureCollection", features };
+}
+
+async function fetchWfsLayer(typeName) {
+  const url =
+    `${WFS_URL}?SERVICE=WFS&VERSION=1.1.0&REQUEST=GetFeature` +
+    `&TYPENAME=${typeName}&OUTPUTFORMAT=GML2&SRSNAME=EPSG:4326`;
+  try {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return wfsGmlToGeoJSON(await response.text(), typeName);
+  } catch (error) {
+    console.error(`Error fetching ${typeName}:`, error);
+    return { type: "FeatureCollection", features: [] };
+  }
+}
+
+// Colors for Kotikalliot points, by Luontokohdeluokka (site type).
+const KOTIKALLIOT_COLORS = {
+  "geologinen kohde": "#8d6e63",
+  "luonnon muistomerkki": "#d81b60",
+  luontokohde: "#2e7d32",
+  virtavesi: "#0288d1",
+};
+const KOTIKALLIOT_TRAIL_COLOR = "#7b1fa2";
+
+// Optional overlay layers with a legend checkbox, keyed by layer id.
+// `param` is the URL parameter set to "0" when the layer is hidden.
+const TOGGLE_LAYERS = {
+  "kotikalliot-trails": { toggleId: "kotikalliot-trails-toggle", param: "t" },
+  "kotikalliot-points": { toggleId: "kotikalliot-points-toggle", param: "k" },
+};
+
 export default function EspooMap() {
   const mapContainerRef = useRef(null);
   const mapRef = useRef(null);
@@ -59,6 +227,206 @@ export default function EspooMap() {
 
       mapRef.current = map;
 
+      // Data and layer state is kept here, outside the style, so the layers
+      // can be rebuilt after a style switch (map.setStyle() drops every
+      // source and layer that was added at runtime).
+      const EMPTY_FC = { type: "FeatureCollection", features: [] };
+      let bikeMapData = EMPTY_FC;
+      let countingData = EMPTY_FC;
+      const hiddenRoadTypes = new Set();
+      let countsVisible = urlParams.get("c") !== "0";
+      let kotikallioPoints = EMPTY_FC;
+      let kotikallioTrails = EMPTY_FC;
+      // Visibility of the TOGGLE_LAYERS, restored from the URL.
+      const layerVisible = Object.fromEntries(
+        Object.entries(TOGGLE_LAYERS).map(([id, { param }]) => [
+          id,
+          urlParams.get(param) !== "0",
+        ]),
+      );
+
+      function updateLayerOpacity() {
+        if (!map.getLayer("pyorailykartta-layer")) return;
+        if (hiddenRoadTypes.size === 0) {
+          map.setPaintProperty("pyorailykartta-layer", "line-opacity", 0.8);
+        } else {
+          const opacityExpression = [
+            "case",
+            [
+              "in",
+              ["get", "ToiminnallinenLuokka"],
+              ["literal", Array.from(hiddenRoadTypes)],
+            ],
+            0,
+            0.8,
+          ];
+          map.setPaintProperty(
+            "pyorailykartta-layer",
+            "line-opacity",
+            opacityExpression,
+          );
+        }
+      }
+
+      // Adds the data sources and layers to the current style. Runs on the
+      // initial style load and again after every style switch.
+      function addDataLayers() {
+        if (map.getSource("pyorailykartta-wfs")) return;
+
+        // Add WFS source
+        map.addSource("pyorailykartta-wfs", {
+          type: "geojson",
+          data: bikeMapData,
+        });
+
+        map.addLayer({
+          id: "pyorailykartta-layer",
+          type: "line",
+          source: "pyorailykartta-wfs",
+          paint: {
+            "line-color": [
+              "match",
+              ["get", "ToiminnallinenLuokka"],
+              "Pyörätie",
+              "#00C853",
+              "Yhdistetty pyörätie ja jalkakäytävä",
+              "#64DD17",
+              "Pyöräkaista ajoradan reunassa",
+              "#FFD600",
+              "Puistoraitti",
+              "#00BFA5",
+              "Jalkakäytävä",
+              "#90A4AE",
+              "Kokoojakatu",
+              "#FF6F00",
+              "Pääkatu",
+              "#E65100",
+              "Tontti-/asunto-/liityntä-/pihakatu",
+              "#BCAAA4",
+              "Katuraide",
+              "#7E57C2",
+              "Joukkoliikenne/terminaali",
+              "#5E35B1",
+              "Pysäköintialue",
+              "#B0BEC5",
+              "Polkupyöräpysäköinti",
+              "#4FC3F7",
+              "Tori/Aukio",
+              "#CFD8DC",
+              "#2196F3",
+            ],
+            "line-width": [
+              "match",
+              ["get", "ToiminnallinenLuokka"],
+              "Pyörätie",
+              3,
+              "Yhdistetty pyörätie ja jalkakäytävä",
+              3,
+              "Pyöräkaista ajoradan reunassa",
+              2.5,
+              "Puistoraitti",
+              2,
+              2,
+            ],
+            "line-opacity": 0.8,
+          },
+        });
+
+        map.addSource("bicycle-counts", {
+          type: "geojson",
+          data: countingData,
+        });
+
+        map.addLayer({
+          id: "bicycle-lines",
+          type: "line",
+          source: "bicycle-counts",
+          paint: {
+            "line-color": [
+              "interpolate",
+              ["linear"],
+              ["get", "total_count"],
+              0,
+              "#fef0d9",
+              1000,
+              "#fdcc8a",
+              5000,
+              "#fc8d59",
+              10000,
+              "#e34a33",
+              15000,
+              "#b30000",
+            ],
+            "line-width": [
+              "interpolate",
+              ["linear"],
+              ["get", "total_count"],
+              0,
+              2,
+              5000,
+              4,
+              15000,
+              8,
+            ],
+            "line-opacity": 0.9,
+          },
+        });
+
+        map.addSource("kotikalliot-trails", {
+          type: "geojson",
+          data: kotikallioTrails,
+        });
+        map.addLayer({
+          id: "kotikalliot-trails",
+          type: "line",
+          source: "kotikalliot-trails",
+          layout: { "line-join": "round", "line-cap": "round" },
+          paint: {
+            "line-color": KOTIKALLIOT_TRAIL_COLOR,
+            "line-width": 3,
+            "line-dasharray": [2, 1.5],
+            "line-opacity": 0.9,
+          },
+        });
+
+        map.addSource("kotikalliot-points", {
+          type: "geojson",
+          data: kotikallioPoints,
+        });
+        map.addLayer({
+          id: "kotikalliot-points",
+          type: "circle",
+          source: "kotikalliot-points",
+          paint: {
+            "circle-radius": ["interpolate", ["linear"], ["zoom"], 9, 3, 14, 7],
+            "circle-color": [
+              "match",
+              ["get", "Luontokohdeluokka"],
+              ...Object.entries(KOTIKALLIOT_COLORS).flat(),
+              "#607d8b",
+            ],
+            "circle-stroke-color": "#fff",
+            "circle-stroke-width": 1.5,
+          },
+        });
+
+        updateLayerOpacity();
+        map.setLayoutProperty(
+          "bicycle-lines",
+          "visibility",
+          countsVisible ? "visible" : "none",
+        );
+        for (const id of Object.keys(TOGGLE_LAYERS)) {
+          map.setLayoutProperty(
+            id,
+            "visibility",
+            layerVisible[id] ? "visible" : "none",
+          );
+        }
+      }
+
+      map.on("style.load", addDataLayers);
+
       // Mapping between road types and short codes
       const roadTypeToCode = {
         Pyörätie: "pt",
@@ -103,6 +471,9 @@ export default function EspooMap() {
         const countsToggle = document.getElementById("bicycle-counts-toggle");
         if (countsToggle && !countsToggle.checked) {
           params.set("c", "0");
+        }
+        for (const [id, { param }] of Object.entries(TOGGLE_LAYERS)) {
+          if (!layerVisible[id]) params.set(param, "0");
         }
 
         const newURL = `${window.location.pathname}?${params.toString()}`;
@@ -159,7 +530,11 @@ export default function EspooMap() {
               const coordinates =
                 lineString.getElementsByTagName("gml:coordinates")[0];
               if (coordinates) {
-                const coords = parseGMLCoordinates(coordinates.textContent);
+                // Requested in EPSG:3879, which this layer returns as
+                // "north,east" - swap and convert to [lng, lat].
+                const coords = parseGMLCoordinates(
+                  coordinates.textContent,
+                ).map(([north, east]) => fromGk25([east, north]));
                 features.push({
                   type: "Feature",
                   geometry: {
@@ -184,8 +559,26 @@ export default function EspooMap() {
 
         // Function to fetch and parse WFS data
         async function fetchBicycleMapData() {
+          // The server's EPSG:4326 output for this layer is broken (every
+          // point comes back as 25,90), so query in its native EPSG:3879
+          // and convert in the browser. Its bbox is in "north,east" order.
           const bounds = map.getBounds();
-          const bbox = `${bounds.getWest()},${bounds.getSouth()},${bounds.getEast()},${bounds.getNorth()}`;
+          const corners = [
+            bounds.getSouthWest(),
+            bounds.getNorthWest(),
+            bounds.getNorthEast(),
+            bounds.getSouthEast(),
+          ].map((c) => toGk25([c.lng, c.lat]));
+          const easts = corners.map(([e]) => e);
+          const norths = corners.map(([, n]) => n);
+          const bbox = [
+            Math.min(...norths),
+            Math.min(...easts),
+            Math.max(...norths),
+            Math.max(...easts),
+          ]
+            .map((v) => v.toFixed(1))
+            .join(",");
 
           const targetUrl =
             "https://kartat.espoo.fi/teklaogcweb/wfs.ashx?" +
@@ -193,7 +586,7 @@ export default function EspooMap() {
             "REQUEST=GetFeature&" +
             "TYPENAME=GIS:Pyorailykartta&" +
             "OUTPUTFORMAT=GML2&" +
-            "SRSNAME=EPSG:4326&" +
+            "SRSNAME=EPSG:3879&" +
             `BBOX=${bbox}`;
 
           try {
@@ -220,64 +613,6 @@ export default function EspooMap() {
           }
         }
 
-        // Add WFS source
-        map.addSource("pyorailykartta-wfs", {
-          type: "geojson",
-          data: { type: "FeatureCollection", features: [] },
-        });
-
-        map.addLayer({
-          id: "pyorailykartta-layer",
-          type: "line",
-          source: "pyorailykartta-wfs",
-          paint: {
-            "line-color": [
-              "match",
-              ["get", "ToiminnallinenLuokka"],
-              "Pyörätie",
-              "#00C853",
-              "Yhdistetty pyörätie ja jalkakäytävä",
-              "#64DD17",
-              "Pyöräkaista ajoradan reunassa",
-              "#FFD600",
-              "Puistoraitti",
-              "#00BFA5",
-              "Jalkakäytävä",
-              "#90A4AE",
-              "Kokoojakatu",
-              "#FF6F00",
-              "Pääkatu",
-              "#E65100",
-              "Tontti-/asunto-/liityntä-/pihakatu",
-              "#BCAAA4",
-              "Katuraide",
-              "#7E57C2",
-              "Joukkoliikenne/terminaali",
-              "#5E35B1",
-              "Pysäköintialue",
-              "#B0BEC5",
-              "Polkupyöräpysäköinti",
-              "#4FC3F7",
-              "Tori/Aukio",
-              "#CFD8DC",
-              "#2196F3",
-            ],
-            "line-width": [
-              "match",
-              ["get", "ToiminnallinenLuokka"],
-              "Pyörätie",
-              3,
-              "Yhdistetty pyörätie ja jalkakäytävä",
-              3,
-              "Pyöräkaista ajoradan reunassa",
-              2.5,
-              "Puistoraitti",
-              2,
-              2,
-            ],
-            "line-opacity": 0.8,
-          },
-        });
 
         // Only load bicycle map data when zoomed in to level 13+
         const MIN_ZOOM = 13;
@@ -287,17 +622,16 @@ export default function EspooMap() {
           if (zoom >= MIN_ZOOM) {
             setIsLoading(true);
             const data = await fetchBicycleMapData();
-            map.getSource("pyorailykartta-wfs").setData(data);
+            bikeMapData = data;
+            map.getSource("pyorailykartta-wfs")?.setData(data);
             setIsLoading(false);
             console.log(
               `Loaded ${data.features.length} bicycle route features`,
             );
           } else {
             // Clear data when zoomed out
-            map.getSource("pyorailykartta-wfs").setData({
-              type: "FeatureCollection",
-              features: [],
-            });
+            bikeMapData = EMPTY_FC;
+            map.getSource("pyorailykartta-wfs")?.setData(EMPTY_FC);
           }
         }
 
@@ -418,8 +752,21 @@ export default function EspooMap() {
           }
         }
 
+        // Kotikalliot (home rocks) sites and nature trails: small,
+        // city-wide layers, so they're loaded once in full. Not awaited, so
+        // they don't hold up the rest of the setup.
+        fetchWfsLayer("GIS:Kotikalliot_pisteet").then((data) => {
+          kotikallioPoints = data;
+          map.getSource("kotikalliot-points")?.setData(data);
+        });
+        fetchWfsLayer("GIS:Kotikalliot_luontopolut").then((data) => {
+          kotikallioTrails = data;
+          map.getSource("kotikalliot-trails")?.setData(data);
+        });
+
         // Load counting data from WFS API via proxy
-        const countingData = await fetchBicycleCountingData();
+        countingData = await fetchBicycleCountingData();
+        map.getSource("bicycle-counts")?.setData(countingData);
         console.log(
           `Loaded ${countingData.features.length} bicycle counting features`,
         );
@@ -434,45 +781,6 @@ export default function EspooMap() {
           );
         }
 
-        map.addSource("bicycle-counts", {
-          type: "geojson",
-          data: countingData,
-        });
-
-        map.addLayer({
-          id: "bicycle-lines",
-          type: "line",
-          source: "bicycle-counts",
-          paint: {
-            "line-color": [
-              "interpolate",
-              ["linear"],
-              ["get", "total_count"],
-              0,
-              "#fef0d9",
-              1000,
-              "#fdcc8a",
-              5000,
-              "#fc8d59",
-              10000,
-              "#e34a33",
-              15000,
-              "#b30000",
-            ],
-            "line-width": [
-              "interpolate",
-              ["linear"],
-              ["get", "total_count"],
-              0,
-              2,
-              5000,
-              4,
-              15000,
-              8,
-            ],
-            "line-opacity": 0.9,
-          },
-        });
 
         // Click handler for bicycle count lines
         map.on("click", "bicycle-lines", (e) => {
@@ -514,6 +822,46 @@ export default function EspooMap() {
             .addTo(map);
         });
 
+        map.on("click", "kotikalliot-points", (e) => {
+          const p = e.features[0].properties;
+          const rows = [
+            `<strong>${escapeHtml(p.Nimi || "Unnamed")}</strong>`,
+            p.Kuvaus && escapeHtml(p.Kuvaus),
+            p.Luontokohdeluokka &&
+              `Type: ${escapeHtml(p.Luontokohdeluokka)}`,
+            p.Yllapitaja && `Maintainer: ${escapeHtml(p.Yllapitaja)}`,
+            /^https?:\/\//.test(p.URL || "") &&
+              `<a href="${escapeHtml(p.URL)}" target="_blank" rel="noopener noreferrer">More info</a>`,
+          ].filter(Boolean);
+          new window.mapboxgl.Popup()
+            .setLngLat(e.features[0].geometry.coordinates)
+            .setHTML(rows.join("<br>"))
+            .addTo(map);
+        });
+
+        map.on("click", "kotikalliot-trails", (e) => {
+          const p = e.features[0].properties;
+          const rows = [
+            `<strong>${escapeHtml(p.Nimi || "Nature trail")}</strong>`,
+            typeof p.Pituus_km === "number" &&
+              `Length: ${p.Pituus_km.toFixed(1)} km`,
+            p["Ylläpitäjä"] && `Maintainer: ${escapeHtml(p["Ylläpitäjä"])}`,
+          ].filter(Boolean);
+          new window.mapboxgl.Popup()
+            .setLngLat(e.lngLat)
+            .setHTML(rows.join("<br>"))
+            .addTo(map);
+        });
+
+        for (const id of ["kotikalliot-points", "kotikalliot-trails"]) {
+          map.on("mouseenter", id, () => {
+            map.getCanvas().style.cursor = "pointer";
+          });
+          map.on("mouseleave", id, () => {
+            map.getCanvas().style.cursor = "";
+          });
+        }
+
         map.on("mouseenter", "bicycle-lines", () => {
           map.getCanvas().style.cursor = "pointer";
         });
@@ -534,7 +882,6 @@ export default function EspooMap() {
         const checkboxes = document.querySelectorAll(
           'input[type="checkbox"][data-road-type]',
         );
-        const hiddenRoadTypes = new Set();
 
         // Restore checkbox states from URL
         const hiddenFromURL = urlParams.get("h");
@@ -566,45 +913,45 @@ export default function EspooMap() {
           });
         });
 
-        function updateLayerOpacity() {
-          if (hiddenRoadTypes.size === 0) {
-            map.setPaintProperty("pyorailykartta-layer", "line-opacity", 0.8);
-          } else {
-            const opacityExpression = [
-              "case",
-              [
-                "in",
-                ["get", "ToiminnallinenLuokka"],
-                ["literal", Array.from(hiddenRoadTypes)],
-              ],
-              0,
-              0.8,
-            ];
-            map.setPaintProperty(
-              "pyorailykartta-layer",
-              "line-opacity",
-              opacityExpression,
-            );
-          }
-        }
-
         // Handle bicycle counts layer toggle
         const bicycleCountsToggle = document.getElementById(
           "bicycle-counts-toggle",
         );
 
         // Restore bicycle counts toggle from URL
-        const countsFromURL = urlParams.get("c");
-        if (countsFromURL === "0") {
+        if (!countsVisible) {
           bicycleCountsToggle.checked = false;
-          map.setLayoutProperty("bicycle-lines", "visibility", "none");
         }
 
         bicycleCountsToggle.addEventListener("change", (e) => {
-          const visibility = e.target.checked ? "visible" : "none";
-          map.setLayoutProperty("bicycle-lines", "visibility", visibility);
+          countsVisible = e.target.checked;
+          if (map.getLayer("bicycle-lines")) {
+            map.setLayoutProperty(
+              "bicycle-lines",
+              "visibility",
+              countsVisible ? "visible" : "none",
+            );
+          }
           updateURL();
         });
+
+        // Legend checkboxes for the optional overlay layers
+        for (const [id, { toggleId }] of Object.entries(TOGGLE_LAYERS)) {
+          const toggle = document.getElementById(toggleId);
+          if (!toggle) continue;
+          toggle.checked = layerVisible[id];
+          toggle.addEventListener("change", (e) => {
+            layerVisible[id] = e.target.checked;
+            if (map.getLayer(id)) {
+              map.setLayoutProperty(
+                id,
+                "visibility",
+                layerVisible[id] ? "visible" : "none",
+              );
+            }
+            updateURL();
+          });
+        }
 
         // Update URL when map moves or zooms
         map.on("moveend", updateURL);
@@ -693,6 +1040,36 @@ export default function EspooMap() {
           <strong>Bicycle Counts (Red-Yellow)</strong>
         </label>
       </div>
+      <hr />
+      <strong>Kotikalliot:</strong>
+      <div className="espoo-legend-item">
+        <label>
+          <input
+            type="checkbox"
+            id="kotikalliot-points-toggle"
+            defaultChecked={true}
+          />
+          <span
+            className="espoo-legend-swatch"
+            style={{ backgroundColor: KOTIKALLIOT_COLORS["geologinen kohde"] }}
+          ></span>
+          Nature sites
+        </label>
+      </div>
+      <div className="espoo-legend-item">
+        <label>
+          <input
+            type="checkbox"
+            id="kotikalliot-trails-toggle"
+            defaultChecked={true}
+          />
+          <span
+            className="espoo-legend-swatch"
+            style={{ backgroundColor: KOTIKALLIOT_TRAIL_COLOR }}
+          ></span>
+          Nature trails
+        </label>
+      </div>
       <div className="espoo-legend-hint">Click routes to see details</div>
     </>
   );
@@ -713,6 +1090,7 @@ export default function EspooMap() {
         )}
 
         <div ref={mapContainerRef} className="map map-tall" />
+        <MapStyleSelector mapRef={mapRef} />
         {isDesktop && (
           <div className="espoo-legend espoo-legend-overlay">
             {legendContents}

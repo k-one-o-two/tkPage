@@ -22,9 +22,11 @@ function HomePage() {
       <div className="home">
         <div className="card article" title="About me">
           <h1>About me</h1>
-          <p>I'm a software dev from Saint-Petersburg, living in Espoo.</p>
-          <p>Here are some texts regarding my interests</p>
-          <h1>Texts</h1>
+          <p>
+            I'm a software dev, cyclist and photographer from Saint-Petersburg,
+            living in Espoo.
+          </p>
+          <p>Here are some texts and tools (marked in red) I have created</p>
           <div className="main-list">
             <Card
               title="Postikortti Suomesta exhibition"
@@ -36,13 +38,19 @@ function HomePage() {
                 to an actual opening event
               </p>
             </Card>
-            <Card title="GPX editor" link="/gpxEdit" art={gpxNote.art}>
+            <Card
+              title="GPX editor"
+              link="/gpxEdit"
+              art={gpxNote.art}
+              accent="hard"
+            >
               <p>I needed a GPX editor, so I made one</p>
             </Card>
             <Card
               title="Espoo Bicycle Map"
               link="/espoo-map"
               art={espooMapNote.art}
+              accent="hard"
             >
               <p>
                 Interactive map showing bicycle infrastructure and traffic data
