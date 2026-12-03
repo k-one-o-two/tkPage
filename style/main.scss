@@ -34,12 +34,81 @@ body {
     background: color-mix(in srgb, $nord5 70%, transparent);
 }
 
+// On wide screens the nav cards sit directly in the header's flex row.
+.nav-links {
+    display: contents;
+}
+
+.menu-toggle,
+.nav-menu {
+    display: none;
+}
+
+@media only screen and (max-width: 600px) {
+    .header {
+        justify-content: space-between;
+        align-items: center;
+        padding: 5px 10px;
+    }
+
+    .nav-links {
+        display: none;
+    }
+
+    .menu-toggle {
+        display: block;
+        font-family: "Mozilla Headline", "Symbols Nerd Font", sans-serif;
+        font-size: 1.5rem;
+        font-weight: bold;
+        padding: 5px 40px 5px 10px;
+        border: none;
+        background-color: $nord9;
+        clip-path: polygon(0 0, calc(100% - 30px) 0, 100% 30px, 100% 100%, 0 100%);
+        cursor: pointer;
+    }
+
+    nav.nav-menu:popover-open {
+        display: flex;
+    }
+
+    nav.nav-menu {
+        // Popovers render in the top layer and are centred by default;
+        // pin this one under the header on the right instead.
+        position: fixed;
+        inset: 60px 10px auto auto;
+        margin: 0;
+        padding: 0 10px 10px;
+        flex-direction: column;
+        align-items: stretch;
+        border: 1px solid $nord6;
+        background: color-mix(in srgb, $nord5 95%, transparent);
+        // Unfold downwards rather than the global sideways popover animation.
+        transform-origin: top;
+        transform: scaleY(0);
+
+        &:popover-open {
+            transform: scaleY(1);
+        }
+    }
+
+    @starting-style {
+        nav.nav-menu:popover-open {
+            transform: scaleY(0);
+        }
+    }
+}
+
 .scrollIndicator {
     position: absolute;
     top: 60;
     left: 10;
     // z-index: 100;
-    font-family: Consolas, Monaco, Andale Mono, Ubuntu Mono, monospace;
+    font-family:
+        Consolas,
+        Monaco,
+        Andale Mono,
+        Ubuntu Mono,
+        monospace;
     color: #4c566a !important;
     writing-mode: vertical-rl;
     text-orientation: mixed;
@@ -51,7 +120,6 @@ html[data-scroll="0"] {
         display: none;
     }
 }
-
 
 .paper {
     background: color-mix(in srgb, $nord5 70%, transparent);
@@ -91,6 +159,9 @@ h3 {
     padding: 3px;
     background-color: color-mix(in srgb, $nord9 10%, transparent);
     text-transform: lowercase;
+}
+h2 {
+    text-align: center;
 }
 
 p,

@@ -83,6 +83,42 @@ function escapeHtml(value) {
     .replace(/"/g, "&quot;");
 }
 
+// Finnish -> English, via /api/translate (which stores results in MongoDB).
+// Resolves to a lookup function that falls back to the original text.
+const translationCache = new Map();
+async function translateToEnglish(texts) {
+  const wanted = [
+    ...new Set(
+      texts
+        .filter((t) => typeof t === "string")
+        .map((t) => t.trim())
+        .filter(Boolean),
+    ),
+  ];
+  const missing = wanted.filter((t) => !translationCache.has(t));
+  if (missing.length > 0) {
+    try {
+      const response = await fetch("/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ texts: missing }),
+      });
+      if (response.ok) {
+        const { translations } = await response.json();
+        for (const [fi, en] of Object.entries(translations)) {
+          translationCache.set(fi, en);
+        }
+      }
+    } catch (error) {
+      console.error("Translation request failed:", error);
+    }
+  }
+  return (text) =>
+    typeof text === "string"
+      ? (translationCache.get(text.trim()) ?? text)
+      : text;
+}
+
 // "x,y[,z] x,y[,z] ..." -> [[x, y], ...] (drops any z value).
 function parseGmlCoordList(text) {
   return text
@@ -824,19 +860,26 @@ export default function EspooMap() {
 
         map.on("click", "kotikalliot-points", (e) => {
           const p = e.features[0].properties;
-          const rows = [
-            `<strong>${escapeHtml(p.Nimi || "Unnamed")}</strong>`,
-            p.Kuvaus && escapeHtml(p.Kuvaus),
-            p.Luontokohdeluokka &&
-              `Type: ${escapeHtml(p.Luontokohdeluokka)}`,
-            p.Yllapitaja && `Maintainer: ${escapeHtml(p.Yllapitaja)}`,
-            /^https?:\/\//.test(p.URL || "") &&
-              `<a href="${escapeHtml(p.URL)}" target="_blank" rel="noopener noreferrer">More info</a>`,
-          ].filter(Boolean);
-          new window.mapboxgl.Popup()
+          // Show the Finnish original immediately, then swap in English.
+          const render = (tr = (s) => s) =>
+            [
+              `<strong>${escapeHtml(p.Nimi || "Unnamed")}</strong>`,
+              p.Kuvaus && escapeHtml(tr(p.Kuvaus)),
+              p.Luontokohdeluokka &&
+                `Type: ${escapeHtml(tr(p.Luontokohdeluokka))}`,
+              p.Yllapitaja && `Maintainer: ${escapeHtml(p.Yllapitaja)}`,
+              /^https?:\/\//.test(p.URL || "") &&
+                `<a href="${escapeHtml(p.URL)}" target="_blank" rel="noopener noreferrer">More info</a>`,
+            ]
+              .filter(Boolean)
+              .join("<br>");
+          const popup = new window.mapboxgl.Popup()
             .setLngLat(e.features[0].geometry.coordinates)
-            .setHTML(rows.join("<br>"))
+            .setHTML(render())
             .addTo(map);
+          translateToEnglish([p.Kuvaus, p.Luontokohdeluokka]).then((tr) => {
+            if (popup.isOpen()) popup.setHTML(render(tr));
+          });
         });
 
         map.on("click", "kotikalliot-trails", (e) => {

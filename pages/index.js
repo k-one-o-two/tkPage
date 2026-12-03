@@ -11,8 +11,6 @@ import { note as speedNote } from "./speed";
 import { note as uncrapNote } from "./uncrap";
 import { note as bikeNote } from "./bike";
 import { note as natureNote } from "./nature";
-import { note as espooMapNote } from "./espoo-map";
-import { note as gpxNote } from "./gpxEdit";
 import { note as pseNote } from "./exhibition";
 
 function HomePage() {
@@ -26,7 +24,7 @@ function HomePage() {
             I'm a software dev, cyclist and photographer from Saint-Petersburg,
             living in Espoo.
           </p>
-          <p>Here are some texts and tools (marked in red) I have created</p>
+          <p>Here are some texts I've written on various topics</p>
           <div className="main-list">
             <Card
               title="Postikortti Suomesta exhibition"
@@ -36,25 +34,6 @@ function HomePage() {
               <p>
                 A text about the Postikortti Suomesta exhibition: from the idea
                 to an actual opening event
-              </p>
-            </Card>
-            <Card
-              title="GPX editor"
-              link="/gpxEdit"
-              art={gpxNote.art}
-              accent="hard"
-            >
-              <p>I needed a GPX editor, so I made one</p>
-            </Card>
-            <Card
-              title="Espoo Bicycle Map"
-              link="/espoo-map"
-              art={espooMapNote.art}
-              accent="hard"
-            >
-              <p>
-                Interactive map showing bicycle infrastructure and traffic data
-                in Espoo
               </p>
             </Card>
             <Card

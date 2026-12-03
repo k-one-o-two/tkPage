@@ -18,6 +18,7 @@ export function Article({ title, description, html, art }) {
         openGraph={{ type: "article", title, description }}
       />
       <h1>{title}</h1>
+      <h2>{description}</h2>
       <div className="article">{html}</div>
     </div>
   );
