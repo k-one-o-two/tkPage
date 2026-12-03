@@ -221,6 +221,15 @@ button {
     transition: background-color ease-in-out 0.3s;
 }
 
+// Art + 4rem gap + title don't fit side by side on a phone; the overflow
+// made the whole page wider than the screen, so mobile browsers zoomed out.
+@media only screen and (max-width: 600px) {
+    .card-link {
+        flex-direction: column;
+        gap: 0;
+    }
+}
+
 .card-small {
     padding-left: 5px;
     padding-top: 5px;
@@ -506,6 +515,26 @@ code {
 
 .flickeImageTile:hover {
     transform: scale(1.1);
+}
+
+// Fixed 300px columns plus the big padding are wider than a phone screen,
+// which made the whole page overflow. Let tiles shrink to fit instead.
+@media only screen and (max-width: 600px) {
+    .images-container,
+    .video-container {
+        padding: 10px;
+        grid-template-columns: repeat(auto-fill, min(300px, 100%));
+    }
+
+    .images-container {
+        grid-auto-rows: auto;
+    }
+
+    .flickeImageTileContainer {
+        width: 100%;
+        height: auto;
+        aspect-ratio: 1;
+    }
 }
 
 /* 2xs, xs */
